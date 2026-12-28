@@ -19,6 +19,7 @@ import {
     mapSortBy,
     setFilter,
     setSubtract,
+    setUnionInto,
 } from "collection-utils";
 import URI from "urijs";
 
@@ -819,6 +820,54 @@ async function addTypesInSchema(
         typeForCanonicalRef.set(loc.canonicalRef, t);
     }
 
+    // The property names declared for an instance at `loc` by the subschemas
+    // that apply to it in place and that quicktype intersects with it:
+    // `allOf` members and `$ref` targets, followed recursively.  These are
+    // the properties `unevaluatedProperties` treats as evaluated.
+    async function propertiesDeclaredInPlace(
+        schema: StringMap,
+        loc: Location,
+        visited: Set<string> = new Set(),
+    ): Promise<Set<string>> {
+        const names = new Set<string>();
+        const key = loc.canonicalRef.toString();
+        if (visited.has(key)) return names;
+        visited.add(key);
+
+        const subschemas: Array<[JSONSchema, Location]> = [];
+        if (typeof schema.$ref === "string") {
+            subschemas.push(
+                await resolver.resolveVirtualRef(loc, Ref.parse(schema.$ref)),
+            );
+        }
+
+        if (Array.isArray(schema.allOf)) {
+            schema.allOf.forEach((sub: unknown, index: number) => {
+                subschemas.push([
+                    sub as JSONSchema,
+                    loc.push("allOf", index.toString()),
+                ]);
+            });
+        }
+
+        for (const [sub, subLocBase] of subschemas) {
+            if (typeof sub !== "object" || sub === null) continue;
+            const subLoc = subLocBase.updateWithID(sub.$id);
+            if (typeof sub.properties === "object" && sub.properties !== null) {
+                for (const name of Object.getOwnPropertyNames(sub.properties)) {
+                    names.add(name);
+                }
+            }
+
+            setUnionInto(
+                names,
+                await propertiesDeclaredInPlace(sub, subLoc, visited),
+            );
+        }
+
+        return names;
+    }
+
     async function makeObject(
         loc: Location,
         attributes: TypeAttributes,
@@ -827,6 +876,7 @@ async function addTypesInSchema(
         additionalProperties: unknown,
         sortKey: (k: string) => number | string = (k: string): string =>
             k.toLowerCase(),
+        declaredInPlace: ReadonlySet<string> = new Set(),
     ): Promise<TypeRef> {
         const required = new Set(requiredArray);
         const propertiesMap = mapSortBy(mapFromObject(properties), (_, k) =>
@@ -869,17 +919,36 @@ async function addTypesInSchema(
         if (additionalRequired.size > 0) {
             const t = additionalPropertiesType;
             if (t === undefined) {
-                return messageError(
-                    "SchemaAdditionalTypesForbidRequired",
-                    withRef(loc),
+                // A required property that this object does not declare
+                // itself, but that a subschema applied in place declares
+                // (`allOf` / `$ref`, seen by `unevaluatedProperties`), is
+                // specified: it becomes a required `any` here, and the
+                // intersection with that subschema narrows it to the
+                // declared type.  Only a name declared nowhere is an error.
+                const undeclared = setSubtract(
+                    additionalRequired,
+                    declaredInPlace,
                 );
-            }
+                if (undeclared.size > 0) {
+                    return messageError(
+                        "SchemaAdditionalTypesForbidRequired",
+                        withRef(loc),
+                    );
+                }
 
-            const additionalProps = mapFromIterable(
-                additionalRequired,
-                (_name) => typeBuilder.makeClassProperty(t, false),
-            );
-            mapMergeInto(props, additionalProps);
+                const anyType = typeBuilder.getPrimitiveType("any");
+                const declaredProps = mapFromIterable(
+                    additionalRequired,
+                    (_name) => typeBuilder.makeClassProperty(anyType, false),
+                );
+                mapMergeInto(props, declaredProps);
+            } else {
+                const additionalProps = mapFromIterable(
+                    additionalRequired,
+                    (_name) => typeBuilder.makeClassProperty(t, false),
+                );
+                mapMergeInto(props, additionalProps);
+            }
         }
 
         return typeBuilder.getUniqueObjectType(
@@ -1174,6 +1243,15 @@ async function addTypesInSchema(
                 return index !== -1 ? index : propertyName.toLowerCase();
             };
 
+            // With `unevaluatedProperties` (and no `additionalProperties`),
+            // properties declared by in-place subschemas count as evaluated,
+            // so a `required` name declared only there is specified.
+            const declaredInPlace =
+                schema.additionalProperties === undefined &&
+                schema.unevaluatedProperties !== undefined
+                    ? await propertiesDeclaredInPlace(schema, loc)
+                    : new Set<string>();
+
             return await makeObject(
                 loc,
                 objectAttributes,
@@ -1181,6 +1259,7 @@ async function addTypesInSchema(
                 required,
                 additionalProperties,
                 orderKey,
+                declaredInPlace,
             );
         }
 
